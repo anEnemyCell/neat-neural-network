@@ -1,0 +1,2213 @@
+// Core/Genome/ConnectionGene.h
+#pragma once
+
+#include "Gene.h"
+
+#include <stdexcept>
+#include <iostream>
+#include <string>
+
+struct ConnectionGene : public Gene {
+    int in_node_id;
+    int out_node_id;
+
+    float weight;
+    bool enabled;
+
+    ConnectionGene(int innovation_num, int fromId, int toId, float initial_weight = 0.0f, bool is_enabled = true)
+        : Gene(innovation_num),
+        in_node_id(fromId),
+        out_node_id(toId),
+        weight(initial_weight),
+        enabled(is_enabled)
+    {
+
+    }
+
+    bool operator==(const ConnectionGene& other) const {
+        return in_node_id == other.in_node_id && out_node_id == other.out_node_id;
+    }
+};
+
+#include <functional>
+
+namespace std {
+    /**
+     * @brief Specialization of std::hash for ConnectionGene, required by unordered_set.
+     * We combine the two node IDs to create a unique hash.
+     */
+    template <>
+    struct hash<ConnectionGene> {
+        size_t operator()(const ConnectionGene& conn) const {
+            size_t h1 = hash<int>()(conn.in_node_id);
+            size_t h2 = hash<int>()(conn.out_node_id);
+
+            return h1 ^ (h2 << 1);
+        }
+    };
+}
+
+// Core/Genome/Gene.h
+#pragma once
+
+class Gene {
+public:
+    Gene(int innovation_number) : innovation_number(innovation_number) {}
+    Gene() : innovation_number(0) {}
+
+    int getInnovationNumber() const { return innovation_number; }
+    void setInnovationNumber(int innovation_number) { this->innovation_number = innovation_number; }
+
+protected:
+    int innovation_number;
+};
+
+// Core/Genome/Genome.cpp
+#include "Genome.h"
+
+#include <iostream>
+#include <queue>
+
+float Genome::calculateGeneticDistance(const Genome& other, const NeatConfig& config) const {
+    const auto& conns1 = connections_.getData();
+    const auto& conns2 = other.connections_.getData();
+
+    size_t i = 0;
+    size_t j = 0;
+
+    float disjoint_genes = 0.0f;
+    float excess_genes = 0.0f;
+    float matching_weight_diff = 0.0f;
+    int num_matching = 0;
+
+    // --- 1. Simultaneous Iteration ---
+    while (i < conns1.size() || j < conns2.size()) {
+        if (i < conns1.size() && j < conns2.size()) {
+            // Both genomes have genes to compare
+            int inno1 = conns1[i].getInnovationNumber();
+            int inno2 = conns2[j].getInnovationNumber();
+
+            if (inno1 == inno2) {
+                // MATCHING GENE
+                matching_weight_diff += std::abs(conns1[i].weight - conns2[j].weight);
+                num_matching++;
+                i++;
+                j++;
+            }
+            else if (inno1 < inno2) {
+                // DISJOINT GENE (in G1 but not G2)
+                disjoint_genes++;
+                i++;
+            }
+            else { // inno2 < inno1
+                // DISJOINT GENE (in G2 but not G1)
+                disjoint_genes++;
+                j++;
+            }
+        }
+        else {
+            // --- 2. Excess Genes ---
+            // One list is exhausted, the rest of the longer list are EXCESS
+
+            // Remaining genes in G1 (conns1) are Excess
+            if (i < conns1.size()) {
+                excess_genes++;
+                i++;
+            }
+            // Remaining genes in G2 (conns2) are Excess
+            else if (j < conns2.size()) {
+                excess_genes++;
+                j++;
+            }
+        }
+    }
+
+    // --- 3. Final Calculation ---
+
+    // N is the number of genes in the larger genome (for normalization)
+    float N = static_cast<float>(std::max(conns1.size(), conns2.size()));
+    if (N < 20.0f) { // If very small, use N=1 to prevent over-normalization
+        N = 1.0f;
+    }
+
+    float avg_weight_diff = (num_matching == 0) ? 0.0f : matching_weight_diff / num_matching;
+
+    // The NEAT distance formula
+    float distance = (config.crossover_excess_coeff * excess_genes / N) +
+        (config.crossover_disjoint_coeff * disjoint_genes / N) +
+        (config.crossover_weight_diff_coeff * avg_weight_diff);
+
+    return distance;
+}
+
+Genome Genome::crossover(const Genome& parent1, const Genome& parent2) {
+    Genome child;
+
+    const auto& conns1 = parent1.connections_.getData();
+    const auto& conns2 = parent2.connections_.getData();
+
+    size_t i = 0;
+    size_t j = 0;
+
+    while (i < conns1.size() || j < conns2.size()) {
+        if (i < conns1.size() && j < conns2.size()) {
+            int inno1 = conns1[i].getInnovationNumber();
+            int inno2 = conns2[j].getInnovationNumber();
+
+            if (inno1 == inno2) {
+                // Validate connection before adding
+                if (conns1[i].in_node_id > 0 && conns1[i].out_node_id > 0) {
+                    if (NeatUtils::randomDouble(0.0, 1.0) < 0.5) {
+                        child.connections_.add_sorted(conns1[i]);
+                    }
+                    else {
+                        child.connections_.add_sorted(conns2[j]);
+                    }
+                }
+                i++;
+                j++;
+            }
+            else if (inno1 < inno2) {
+                // Only take from fitter parent (parent1) if valid
+                if (conns1[i].in_node_id > 0 && conns1[i].out_node_id > 0) {
+                    child.connections_.add_sorted(conns1[i]);
+                }
+                i++;
+            }
+            else {
+                j++;
+            }
+        }
+        else {
+            if (i < conns1.size()) {
+                if (conns1[i].in_node_id > 0 && conns1[i].out_node_id > 0) {
+                    child.connections_.add_sorted(conns1[i]);
+                }
+                i++;
+            }
+            else if (j < conns2.size()) {
+                j++;
+            }
+        }
+    }
+
+    // Inherit nodes from fitter parent (parent1)
+    child.nodes_ = parent1.nodes_;
+
+    return child;
+}
+
+void Genome::mutate(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config) {
+    if (config.mutation_weight_perturb_chance > NeatUtils::randomDouble(0.0, 1.0)) {
+        mutateWeights(config.mutation_weight_perturb_strength);
+    }
+    if (config.mutation_add_node_chance > NeatUtils::randomDouble(0.0, 1.0)) {
+        mutateAddNode(tracker, next_node_id);
+    }
+    if (config.mutation_add_connection_chance > NeatUtils::randomDouble(0.0, 1.0)) {
+        mutateAddConnection(tracker);
+    }
+    if (config.mutation_link_toggle_chance > NeatUtils::randomDouble(0.0, 1.0)) {
+        mutateLinkToggle();
+	}
+}
+
+int Genome::getHighestNodeId() const {
+    int max_id = 0;
+
+    if (nodes_.size() == 0) {
+        return 0;
+    }
+
+    const std::vector<NodeGene>& node_data = nodes_.getData();
+
+    for (const auto& node : node_data) {
+        if (node.id > max_id) {
+            max_id = node.id;
+        }
+    }
+
+    return max_id;
+}
+
+void Genome::mutateWeights(float strength) {
+    if (connections_.size() == 0) {
+        std::cout << "MUTATION: Cannot mutate weights - no connections" << std::endl;
+        return;
+    }
+
+    ConnectionGene& conn = connections_.random_element();
+
+    // NEAT-style: 90% chance to perturb, 10% chance to assign new weight
+    if (NeatUtils::randomBool(0.9)) {
+        // Perturb with Gaussian noise scaled by strength
+        double delta = NeatUtils::randomGaussian(0.0, strength);
+        conn.weight += delta;
+    }
+    else {
+        // Replace with new random weight in [-1, 1]
+        conn.weight = NeatUtils::randomDouble(-1.0, 1.0);
+    }
+
+    // Clamp to keep weights bounded
+    conn.weight = NeatUtils::clamp(conn.weight, -5.0f, 5.0f);
+}
+
+void Genome::mutateAddConnection(InnovationTracker& tracker) {
+    if (nodes_.size() < 2) return;
+
+    std::vector<NodeGene> node_list = nodes_.getData();
+    
+    for (size_t attempts = 0; attempts < 200; attempts++) { // More attempts
+        // Get two random distinct nodes
+        int idx1 = NeatUtils::randomInt(0, node_list.size() - 1);
+        int idx2 = NeatUtils::randomInt(0, node_list.size() - 1);
+        if (idx1 == idx2) continue;
+
+        const NodeGene& node1 = node_list[idx1];
+        const NodeGene& node2 = node_list[idx2];
+        
+        // More permissive: allow connections if nodes are in different layers
+        // Don't require strict x ordering for all cases
+        if (node1.x == node2.x) {
+            // Same layer - only allow if one is input and one is output (shouldn't happen but safety)
+            continue;
+        }
+        
+        // Determine source and target based on layer position
+        int from_id, to_id;
+        if (node1.x < node2.x) {
+            from_id = node1.id;
+            to_id = node2.id;
+        } else {
+            from_id = node2.id;
+            to_id = node1.id;
+        }
+
+        // Check if connection already exists
+        ConnectionGene test_conn(0, from_id, to_id);
+        if (connections_.contains(test_conn)) continue;
+
+        // Less strict cycle checking for small networks
+        if (connections_.size() < 10) {
+            // For very small networks, be more permissive about cycles
+            // (they're unlikely to occur in minimal networks)
+        } else if (wouldCreateCycle(from_id, to_id)) {
+            continue;
+        }
+
+        // Create the connection
+        int innovation = tracker.get_connection_innovation_num(from_id, to_id);
+        ConnectionGene new_conn(innovation, from_id, to_id);
+        new_conn.weight = NeatUtils::randomDouble(-2.0, 2.0); // Wider weight range
+        
+        connections_.add_sorted(new_conn);
+        return;
+    }
+}
+
+void Genome::mutateAddNode(InnovationTracker& tracker, int& next_node_id) {
+    if (connections_.size() == 0) {
+        std::cout << "MUTATION: Cannot add node - no connections to split" << std::endl;
+        return;
+    }
+
+    ConnectionGene& conn = connections_.random_element();
+
+    // Use find_by_id instead of direct indexing
+    NodeGene* in_node_ptr = nodes_.find_by_id(conn.in_node_id);
+    NodeGene* out_node_ptr = nodes_.find_by_id(conn.out_node_id);
+
+    if (!in_node_ptr || !out_node_ptr) {
+        std::cout << "MUTATION: Cannot find nodes for connection "
+            << conn.in_node_id << " -> " << conn.out_node_id << std::endl;
+        return;
+    }
+
+    NodeGene& in_node = *in_node_ptr;
+    NodeGene& out_node = *out_node_ptr;
+
+    NodeGene middle(next_node_id, NodeGene::HIDDEN, NodeGene::SIGMOID, 0, 0);
+    middle.x = (in_node.x + out_node.x) / 2.0f;
+    middle.y = (in_node.y + out_node.y) / 2.0f + NeatUtils::randomDouble(-0.05, 0.05);
+
+    middle.setInnovationNumber(tracker.get_new_node_innovation_num());
+
+    ConnectionGene con1(tracker.get_connection_innovation_num(in_node.id, middle.id),
+        in_node.id, middle.id, 1.0f);
+    ConnectionGene con2(tracker.get_connection_innovation_num(middle.id, out_node.id),
+        middle.id, out_node.id, conn.weight);
+
+    connections_.remove(conn);
+    connections_.add_sorted(con1);
+    connections_.add_sorted(con2);
+
+    nodes_.add(middle);
+    next_node_id++;
+}
+
+void Genome::mutateLinkToggle() {
+    if (connections_.size() == 0) return;
+
+    ConnectionGene& conn = connections_.random_element();
+
+    if (conn.enabled) {
+        // Disable with high probability (e.g. 95%)
+        if (NeatUtils::randomBool(0.95)) {
+            conn.enabled = false;
+        }
+    }
+    else {
+        // Enable with lower probability (e.g. 25%)
+        if (NeatUtils::randomBool(0.25)) {
+            conn.enabled = true;
+        }
+    }
+}
+
+bool Genome::wouldCreateCycle(int from_node_id, int to_node_id) const {
+    // Simple check: if there's already a path from to_node_id to from_node_id, it would create a cycle
+    std::unordered_set<int> visited;
+    std::queue<int> queue;
+
+    queue.push(to_node_id);
+    visited.insert(to_node_id);
+
+    while (!queue.empty()) {
+        int current = queue.front();
+        queue.pop();
+
+        // Check all outgoing connections from current node
+        for (const auto& conn : connections_.getData()) {
+            if (conn.in_node_id == current && conn.enabled) {
+                if (conn.out_node_id == from_node_id) {
+                    return true; // Cycle detected!
+                }
+                if (visited.find(conn.out_node_id) == visited.end()) {
+                    visited.insert(conn.out_node_id);
+                    queue.push(conn.out_node_id);
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+void Genome::print(std::ostream& os) const {
+    os << "=== GENOME STRUCTURE ===" << std::endl;
+    os << "Fitness: " << raw_fitness_ << " (adjusted: " << adjusted_fitness_ << ")" << std::endl;
+    os << "Species: " << species_id_ << std::endl;
+
+    // Print nodes
+    os << "\nNODES (" << nodes_.size() << " total):" << std::endl;
+    os << "ID\tType\t\tActivation\tX\tY\tInnovation" << std::endl;
+    os << "------------------------------------------------------------------------" << std::endl;
+
+    for (const auto& node : nodes_.getData()) {
+        std::string type_str;
+        switch (node.type) {
+        case NodeGene::INPUT: type_str = "INPUT"; break;
+        case NodeGene::HIDDEN: type_str = "HIDDEN"; break;
+        case NodeGene::OUTPUT: type_str = "OUTPUT"; break;
+        }
+
+        std::string activation_str;
+        switch (node.activation) {
+        case NodeGene::SIGMOID: activation_str = "SIGMOID"; break;
+        case NodeGene::RELU: activation_str = "RELU"; break;
+        case NodeGene::TANH: activation_str = "TANH"; break;
+        }
+
+        os << node.id << "\t" << type_str << "\t\t" << activation_str
+            << "\t" << node.x << "\t" << node.y << "\t" << node.getInnovationNumber() << std::endl;
+    }
+
+    // Print connections
+    os << "\nCONNECTIONS (" << connections_.size() << " total):" << std::endl;
+    os << "From\tTo\tWeight\tEnabled\tInnovation" << std::endl;
+    os << "------------------------------------------------------------------------" << std::endl;
+
+    for (const auto& conn : connections_.getData()) {
+        os << conn.in_node_id << "\t" << conn.out_node_id << "\t"
+            << std::fixed << std::setprecision(3) << conn.weight << "\t"
+            << (conn.enabled ? "YES" : "NO") << "\t"
+            << conn.getInnovationNumber() << std::endl;
+    }
+
+    // Print network analysis
+    os << "\nNETWORK ANALYSIS:" << std::endl;
+    int input_count = 0, hidden_count = 0, output_count = 0;
+    int enabled_connections = 0, disabled_connections = 0;
+
+    for (const auto& node : nodes_.getData()) {
+        switch (node.type) {
+        case NodeGene::INPUT: input_count++; break;
+        case NodeGene::HIDDEN: hidden_count++; break;
+        case NodeGene::OUTPUT: output_count++; break;
+        }
+    }
+
+    for (const auto& conn : connections_.getData()) {
+        if (conn.enabled) enabled_connections++;
+        else disabled_connections++;
+    }
+
+    os << "Inputs: " << input_count << ", Hidden: " << hidden_count
+        << ", Outputs: " << output_count << std::endl;
+    os << "Connections: " << enabled_connections << " enabled, "
+        << disabled_connections << " disabled" << std::endl;
+}
+
+void Genome::printSummary(std::ostream& os) const {
+    int inputs = 0, hidden = 0, outputs = 0;
+    int enabled = 0, disabled = 0;
+
+    for (const auto& node : nodes_.getData()) {
+        switch (node.type) {
+        case NodeGene::INPUT: inputs++; break;
+        case NodeGene::HIDDEN: hidden++; break;
+        case NodeGene::OUTPUT: outputs++; break;
+        }
+    }
+
+    for (const auto& conn : connections_.getData()) {
+        if (conn.enabled) enabled++;
+        else disabled++;
+    }
+
+    os << "Genome[Fit=" << raw_fitness_ << ", Nodes=" << nodes_.size()
+        << " (I:" << inputs << " H:" << hidden << " O:" << outputs << ")"
+        << ", Conns=" << connections_.size() << " (E:" << enabled << " D:" << disabled << ")]";
+}
+
+// Core/Genome/Genome.h
+#pragma once
+
+#include "NodeGene.h"
+#include "ConnectionGene.h"
+#include <Core/Utils/RandomHashSet.h>
+#include <Core/NeatConfig.h>
+#include <Core/Utils/InnovationTracker.h>
+
+class NeuralNetwork;
+
+class Genome {
+public:
+    Genome() = default;
+
+    const RandomHashSet<NodeGene>& getNodes() const { return nodes_; }
+    RandomHashSet<NodeGene>& getNodes() { return nodes_; }
+
+    const RandomHashSet<ConnectionGene>& getConnections() const { return connections_; }
+    RandomHashSet<ConnectionGene>& getConnections() { return connections_; }
+
+    float getRawFitness() const { return raw_fitness_; }
+    void setRawFitness(float fitness) { raw_fitness_ = fitness; }
+
+    float getAdjustedFitness() const { return adjusted_fitness_; }
+    void setAdjustedFitness(float fitness) { adjusted_fitness_ = fitness; }
+
+    size_t getSpeciesId() const { return species_id_; }
+    void setSpeciesId(size_t id) { species_id_ = id; }
+
+    /**
+     * @brief Calculates the genetic distance between this genome and another.
+     * Required for Speciation.
+     * @param other The genome to compare against.
+     * @return A float representing the distance.
+     */
+    float calculateGeneticDistance(const Genome& other, const NeatConfig& config) const;
+
+    /**
+     * @brief Creates a new offspring genome from two parent genomes.
+     * Required for Reproduction (Crossover).
+     * @param parent1 The fitter parent.
+     * @param parent2 The less fit parent.
+     * @return A new Genome object (the offspring).
+     */
+    static Genome crossover(const Genome& parent1, const Genome& parent2);
+
+    /**
+     * @brief Applies a random structural or weight change to the genome.
+     * Required for Mutation.
+     */
+    void mutate(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config);
+
+    /**
+     * @brief Helper to check the highest node ID currently in use.
+     * Essential for ensuring new node mutations don't reuse IDs.
+     */
+    int getHighestNodeId() const;
+
+    /**
+     * @brief Print the genome structure in readable format
+     */
+    void print(std::ostream& os = std::cout) const;
+
+    /**
+     * @brief Print brief summary of genome
+     */
+    void printSummary(std::ostream& os = std::cout) const;
+
+private:
+    void mutateWeights(float strength);
+    void mutateAddConnection(InnovationTracker& tracker);
+    void mutateAddNode(InnovationTracker& tracker, int& next_node_id);
+    void mutateLinkToggle();
+
+    bool wouldCreateCycle(int from_node_id, int to_node_id) const;
+
+private:
+    RandomHashSet<NodeGene> nodes_;
+    RandomHashSet<ConnectionGene> connections_;
+
+    float raw_fitness_ = 0.0f;
+    float adjusted_fitness_ = 0.0f;
+    size_t species_id_ = 0;
+};
+
+// Core/Genome/NodeGene.h
+#pragma once
+
+#include "Gene.h"
+
+struct NodeGene : public Gene {
+    int id;
+    enum Type { INPUT, HIDDEN, OUTPUT };
+    Type type;
+    float x, y;
+
+    enum Activation { SIGMOID, RELU, TANH };
+    Activation activation;
+
+    NodeGene(int node_id, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
+        : Gene(0), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    }
+
+    NodeGene(int node_id, int innovation_num, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
+        : Gene(innovation_num), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    }
+
+    NodeGene() : Gene(0), id(0), type(HIDDEN), activation(SIGMOID), x(0), y(0) {
+    }
+
+    bool operator==(const NodeGene& other) const {
+        return id == other.id;
+    }
+};
+
+#include <functional>
+
+namespace std {
+    /**
+     * @brief Specialization of std::hash for NodeGene, required by unordered_set.
+     * Hashed based purely on the unique Node ID.
+     */
+    template <>
+    struct hash<NodeGene> {
+        size_t operator()(const NodeGene& node) const {
+            return hash<int>()(node.id);
+        }
+    };
+}
+
+// Core/Genome/Types.h
+#pragma once
+
+
+// Core/Neat.h
+#pragma once
+
+/**
+ * @file Neat.h
+ * @brief Main header for the NEAT (NeuroEvolution of Augmenting Topologies) library.
+ *
+ * This header provides a unified interface for using the NEAT evolutionary algorithm.
+ * Include this single header to access all NEAT functionality.
+ */
+
+ // Core NEAT components
+#include "Genome/Gene.h"
+#include "Genome/NodeGene.h"
+#include "Genome/ConnectionGene.h"
+#include "Genome/Genome.h"
+#include "Network/NeuralNetwork.h"
+#include "Population/Population.h"
+#include "Species/Species.h"
+#include "Utils/InnovationTracker.h"
+#include "Utils/RandomHashSet.h"
+#include "Utils/Utils.h"
+#include "NeatConfig.h"  // Now contains the NeatConfig struct
+
+namespace neat {
+
+    /**
+     * @brief Main class for managing NEAT evolution.
+     *
+     * This class provides a high-level interface for evolving neural networks
+     * using the NEAT algorithm. It handles population management, evolution,
+     * and fitness evaluation.
+     */
+    class NEAT {
+    private:
+        Population population_;
+        NeatConfig config_;
+        std::function<float(const Genome&)> fitness_function_;
+        bool is_initialized_ = false;
+
+    public:
+        /**
+         * @brief Construct a new NEAT instance with custom configuration.
+         * @param config NEAT configuration parameters
+         * @param fitness_function The function to evaluate genome fitness
+         */
+        NEAT(const NeatConfig& config = NeatConfig(),
+            std::function<float(const Genome&)> fitness_function = nullptr)
+            : config_(config), fitness_function_(fitness_function) {
+
+            if (!config_.validate()) {
+                throw std::invalid_argument("Invalid NEAT configuration");
+            }
+        }
+
+        /**
+         * @brief Initialize the NEAT population.
+         *
+         * Creates the initial population of genomes with minimal networks.
+         * Must be called before evolve().
+         */
+        void initialize() {
+            population_.initialize(config_);
+            is_initialized_ = true;
+        }
+
+        /**
+         * @brief Set the fitness evaluation function.
+         * @param fitness_function Function that takes a Genome and returns its fitness (higher is better).
+         */
+        void setFitnessFunction(std::function<float(const Genome&)> fitness_function) {
+            fitness_function_ = fitness_function;
+        }
+
+        /**
+         * @brief Update the NEAT configuration.
+         * @param config New configuration parameters
+         */
+        void setConfig(const NeatConfig& config) {
+            if (!config.validate()) {
+                throw std::invalid_argument("Invalid NEAT configuration");
+            }
+            config_ = config;
+            // Reinitialize if already initialized
+            if (is_initialized_) {
+                initialize();
+            }
+        }
+
+        /**
+         * @brief Get the current configuration.
+         */
+        const NeatConfig& getConfig() const {
+            return config_;
+        }
+
+        /**
+         * @brief Run evolution for a specified number of generations.
+         * @param generations Number of generations to evolve.
+         * @param callback Optional callback function called after each generation.
+         */
+        void evolve(int generations, std::function<void(int, float, const Genome&)> callback = nullptr) {
+            if (!is_initialized_) {
+                throw std::runtime_error("NEAT not initialized. Call initialize() first.");
+            }
+            if (!fitness_function_) {
+                throw std::runtime_error("No fitness function set. Call setFitnessFunction() first.");
+            }
+
+            for (int gen = 0; gen < generations; gen++) {
+                // Evaluate all genomes
+                const auto& genomes = population_.getGenomes();
+                for (size_t i = 0; i < genomes.size(); i++) {
+                    float fitness = fitness_function_(genomes[i]);
+                    population_.setGenomeFitness(i, fitness);
+                }
+
+                // Evolve to next generation
+                population_.evolveOneGeneration(config_);
+
+                // Call callback if provided
+                if (callback) {
+                    const Genome& best_genome = population_.getBestGenome();
+                    callback(gen, best_genome.getRawFitness(), best_genome);
+                }
+            }
+        }
+
+        /**
+         * @brief Run evolution until a fitness threshold is reached.
+         * @param target_fitness Stop when best fitness reaches this value.
+         * @param max_generations Maximum generations to run (0 = unlimited).
+         * @param callback Optional callback function called after each generation.
+         * @return The generation when target was reached, or -1 if not reached.
+         */
+        int evolveUntil(float target_fitness, int max_generations = 0,
+            std::function<void(int, float, const Genome&)> callback = nullptr) {
+            if (!is_initialized_) {
+                throw std::runtime_error("NEAT not initialized. Call initialize() first.");
+            }
+            if (!fitness_function_) {
+                throw std::runtime_error("No fitness function set. Call setFitnessFunction() first.");
+            }
+
+            int gen = 0;
+            while (max_generations == 0 || gen < max_generations) {
+                // Evaluate all genomes
+                const auto& genomes = population_.getGenomes();
+                for (size_t i = 0; i < genomes.size(); i++) {
+                    float fitness = fitness_function_(genomes[i]);
+                    population_.setGenomeFitness(i, fitness);
+                }
+
+                // Check if target fitness reached
+                const Genome& best_genome = population_.getBestGenome();
+                float best_fitness = best_genome.getRawFitness();
+
+                if (callback) {
+                    callback(gen, best_fitness, best_genome);
+                }
+
+                if (best_fitness >= target_fitness) {
+                    return gen;
+                }
+
+                // Evolve to next generation
+                population_.evolveOneGeneration(config_);
+                gen++;
+            }
+
+            return -1; // Target not reached
+        }
+
+        /**
+         * @brief Get the best genome from the current population.
+         * @return The genome with the highest fitness.
+         */
+        const Genome& getBestGenome() const {
+            return population_.getBestGenome();
+        }
+
+        /**
+         * @brief Get the best neural network from the current population.
+         * @return A NeuralNetwork created from the best genome.
+         */
+        NeuralNetwork getBestNetwork() const {
+            return NeuralNetwork::fromGenome(population_.getBestGenome());
+        }
+
+        /**
+         * @brief Get the current generation number.
+         */
+        int getGeneration() const {
+            return population_.getGeneration();
+        }
+
+        /**
+         * @brief Get the entire current population.
+         */
+        const std::vector<Genome>& getPopulation() const {
+            return population_.getGenomes();
+        }
+
+        /**
+         * @brief Get information about species in the current population.
+         */
+        const std::vector<Species>& getSpecies() const {
+            return population_.getSpecies();
+        }
+
+        /**
+         * @brief Print current population statistics.
+         */
+        void printStats() const {
+            population_.printStatistics();
+        }
+
+        /**
+         * @brief Print current configuration.
+         */
+        void printConfig() const {
+            config_.print();
+        }
+
+        /**
+         * @brief Reset the evolution (clear population and start over).
+         */
+        void reset() {
+            population_.initialize(config_);
+        }
+
+        /**
+         * @brief Save the best genome to a file.
+         * @param filename File to save to.
+         */
+        /*
+        void saveBestGenome(const std::string& filename) const {
+            // Implementation remains the same as before
+            std::ofstream file(filename);
+            if (!file.is_open()) {
+                throw std::runtime_error("Cannot open file for writing: " + filename);
+            }
+
+            const Genome& best = population_.getBestGenome();
+            file << "NEAT Genome v1.0\n";
+            file << "Fitness: " << best.getRawFitness() << "\n";
+
+            // Save nodes
+            const auto& nodes = best.getNodes().getData();
+            file << "Nodes: " << nodes.size() << "\n";
+            for (const auto& node : nodes) {
+                file << node.id << " " << static_cast<int>(node.type) << " "
+                    << static_cast<int>(node.activation) << "\n";
+            }
+
+            // Save connections
+            const auto& connections = best.getConnections().getData();
+            file << "Connections: " << connections.size() << "\n";
+            for (const auto& conn : connections) {
+                file << conn.in_node_id << " " << conn.out_node_id << " "
+                    << conn.weight << " " << conn.enabled << " "
+                    << conn.getInnovationNumber() << "\n";
+            }
+
+            file.close();
+        }
+        */
+    };
+
+} // namespace neat
+
+// Convenience typedef for the main NEAT class
+using NEAT = neat::NEAT;
+
+// Core/NeatConfig.h
+#pragma once
+
+/**
+ * @brief Configuration structure for NEAT algorithm parameters.
+ *
+ * Pass an instance of this struct to the NEAT constructor to customize
+ * the evolutionary algorithm behavior.
+ */
+struct NeatConfig {
+    // Population settings
+    int population_size = 150;
+    int input_node_count = 2;
+    int output_node_count = 1;
+    bool use_bias_node = false;
+
+    // Mutation rates (0.0 - 1.0)
+    float mutation_weight_perturb_chance = 0.8f;
+    float mutation_weight_perturb_strength = 1.0f;
+    float mutation_add_connection_chance = 0.08f;
+    float mutation_add_node_chance = 0.05f;
+    float mutation_link_toggle_chance = 0.01f;
+
+    // Speciation settings
+    float species_compatibility_threshold = 2.0f;
+    float species_elitism_rate = 0.15f;
+    int species_stagnation_generations = 15;
+    int species_young_age_threshold = 10;
+
+    // Crossover settings
+    float crossover_disjoint_coeff = 1.0f;
+    float crossover_excess_coeff = 1.0f;
+    float crossover_weight_diff_coeff = 0.5f;
+
+    // Weight settings
+    float initial_weight_min = -2.0f;
+    float initial_weight_max = 2.0f;
+    float weight_perturb_range = 0.5f;
+
+    // Default configurations for common problems
+    static NeatConfig xorConfig() {
+        NeatConfig config;
+        config.population_size = 250;
+        config.input_node_count = 2;
+        config.output_node_count = 1;
+        config.use_bias_node = true;  // CRITICAL FOR XOR!
+
+        // Much higher mutation rates for exploration
+        config.mutation_weight_perturb_chance = 0.95f;
+        config.mutation_weight_perturb_strength = 2.0f;
+        config.mutation_add_connection_chance = 0.4f;  // 4x higher than before
+        config.mutation_add_node_chance = 0.2f;
+        config.mutation_link_toggle_chance = 0.1f;
+
+        // More lenient speciation to protect innovation
+        config.species_compatibility_threshold = 4.0f;  // Higher = more species
+        config.species_elitism_rate = 0.15f;
+        config.species_stagnation_generations = 25;  // Don't kill species too quickly
+        config.species_young_age_threshold = 8;  // Protect young species
+
+        // Wider weight ranges
+        config.initial_weight_min = -3.0f;
+        config.initial_weight_max = 3.0f;
+        config.weight_perturb_range = 2.0f;
+
+        // Crossover settings
+        config.crossover_disjoint_coeff = 1.0f;
+        config.crossover_excess_coeff = 1.0f;
+        config.crossover_weight_diff_coeff = 0.4f;  // Lower weight difference coefficient
+
+        return config;
+    }
+
+    static NeatConfig classificationConfig(int inputs, int outputs) {
+        NeatConfig config;
+        config.input_node_count = inputs;
+        config.output_node_count = outputs;
+        config.use_bias_node = true;
+        config.population_size = 300;
+        config.mutation_add_connection_chance = 0.1f;
+        return config;
+    }
+
+    static NeatConfig reinforcementLearningConfig(int inputs, int outputs) {
+        NeatConfig config;
+        config.input_node_count = inputs;
+        config.output_node_count = outputs;
+        config.use_bias_node = true;
+        config.population_size = 250;
+        config.mutation_weight_perturb_chance = 0.9f;
+        config.mutation_add_node_chance = 0.03f;
+        return config;
+    }
+
+    // Validation
+    bool validate() const {
+        if (population_size <= 0) return false;
+        if (input_node_count <= 0) return false;
+        if (output_node_count <= 0) return false;
+        if (mutation_weight_perturb_chance < 0.0f || mutation_weight_perturb_chance > 1.0f) return false;
+        if (species_elitism_rate < 0.0f || species_elitism_rate > 1.0f) return false;
+        return true;
+    }
+
+    void print() const {
+        printf("NEAT Configuration:\n");
+        printf("  Population: %d genomes\n", population_size);
+        printf("  Network: %d inputs, %d outputs, bias: %s\n",
+            input_node_count, output_node_count, use_bias_node ? "yes" : "no");
+        printf("  Mutation chances: weight=%.2f, connection=%.2f, node=%.2f\n",
+            mutation_weight_perturb_chance, mutation_add_connection_chance, mutation_add_node_chance);
+        printf("  Speciation: threshold=%.1f, elitism=%.1f%%\n",
+            species_compatibility_threshold, species_elitism_rate * 100.0f);
+    }
+};
+
+// Core/Network/NeuralNetwork.cpp
+#include "NeuralNetwork.h"
+
+#include <iostream>
+
+NeuralNetwork NeuralNetwork::fromGenome(const Genome& genome) {
+    NeuralNetwork network;
+
+    // 1. Create nodes
+    for (const auto& node_gene : genome.getNodes().getData()) {
+        network.nodes_.emplace(node_gene.id, NetworkNode(node_gene.id, node_gene.type, node_gene.activation));
+        if (node_gene.type == NodeGene::INPUT) {
+            network.input_node_ids_.push_back(node_gene.id);
+        }
+        else if (node_gene.type == NodeGene::OUTPUT) {
+            network.output_node_ids_.push_back(node_gene.id);
+        }
+    }
+
+    std::sort(network.input_node_ids_.begin(), network.input_node_ids_.end());
+    std::sort(network.output_node_ids_.begin(), network.output_node_ids_.end());
+
+    // 2. Add connections (assumed valid and enabled)
+    for (const auto& conn_gene : genome.getConnections().getData()) {
+        network.nodes_.at(conn_gene.out_node_id).incoming_connections.emplace_back(
+            conn_gene.in_node_id, conn_gene.weight
+        );
+    }
+
+    // 3. Build execution order
+    network.buildExecutionOrder();
+
+    return network;
+}
+
+void NeuralNetwork::buildExecutionOrder() {
+    execution_order_.clear();
+
+    std::unordered_map<int, int> in_degree;
+    std::unordered_map<int, std::vector<int>> outgoing_edges;
+    std::queue<int> queue;
+
+    for (const auto& [node_id, node] : nodes_) {
+        in_degree[node_id] = 0;
+    }
+
+    for (const auto& [target_id, node] : nodes_) {
+        for (const auto& conn : node.incoming_connections) {
+            outgoing_edges[conn.first].push_back(target_id);
+            in_degree[target_id]++;
+        }
+    }
+
+    for (const auto& [node_id, _] : nodes_) {
+        if (in_degree[node_id] == 0) {
+            queue.push(node_id);
+        }
+    }
+
+    while (!queue.empty()) {
+        int current_id = queue.front();
+        queue.pop();
+        execution_order_.push_back(current_id);
+
+        for (int target_id : outgoing_edges[current_id]) {
+            if (--in_degree[target_id] == 0) {
+                queue.push(target_id);
+            }
+        }
+    }
+
+    // No cycle check needed for feedforward-only networks
+}
+
+std::vector<double> NeuralNetwork::evaluate(const std::vector<double>& inputs) {
+    if (inputs.size() != input_node_ids_.size()) {
+        throw std::invalid_argument("Input size doesn't match network input count");
+    }
+
+    reset();
+
+    // 1. Set input values
+    for (size_t i = 0; i < input_node_ids_.size(); i++) {
+        nodes_.at(input_node_ids_[i]).value = inputs[i];
+    }
+
+    // 2. Propagate through network in topological order
+    for (int node_id : execution_order_) {
+        auto& node = nodes_.at(node_id);
+
+        // Skip input nodes (already set)
+        if (node.type == NodeGene::INPUT) continue;
+
+        double sum = 0.0;
+
+        // Sum all incoming connections
+        for (const auto& conn : node.incoming_connections) {
+            const auto& source_node = nodes_.at(conn.first);
+            sum += source_node.value * conn.second;
+        }
+
+        // Add bias (if using bias nodes)
+        // sum += node.bias;
+
+        // Apply activation function
+        node.value = applyActivation(sum, node.activation);
+    }
+
+    // 3. Collect output values
+    std::vector<double> outputs;
+    outputs.reserve(output_node_ids_.size());
+    for (int output_id : output_node_ids_) {
+        outputs.push_back(nodes_.at(output_id).value);
+    }
+
+    return outputs;
+}
+
+double NeuralNetwork::applyActivation(double x, NodeGene::Activation activation) const {
+    switch (activation) {
+    case NodeGene::SIGMOID:
+        return 1.0 / (1.0 + std::exp(-x));
+
+    case NodeGene::RELU:
+        return std::max(0.0, x);
+
+    case NodeGene::TANH:
+        return std::tanh(x);
+
+    default:
+        return 1.0 / (1.0 + std::exp(-x)); // Default to sigmoid
+    }
+}
+
+void NeuralNetwork::reset() {
+    for (auto& pair : nodes_) {
+        pair.second.value = 0.0;
+    }
+}
+
+void NeuralNetwork::printStructure() const {
+    std::cout << "Neural Network Structure:" << std::endl;
+    std::cout << "Inputs: " << input_node_ids_.size() << ", Outputs: " << output_node_ids_.size()
+        << ", Total Nodes: " << nodes_.size() << std::endl;
+
+    std::cout << "Execution Order: ";
+    for (int id : execution_order_) {
+        std::cout << id << " ";
+    }
+    std::cout << std::endl;
+
+    // Count connections
+    size_t total_connections = 0;
+    for (const auto& pair : nodes_) {
+        total_connections += pair.second.incoming_connections.size();
+    }
+    std::cout << "Total Enabled Connections: " << total_connections << std::endl;
+}
+
+// Core/Network/NeuralNetwork.h
+#pragma once
+
+#include "Core/Genome/Genome.h"
+#include "Core/Utils/Utils.h"
+#include <vector>
+#include <map>
+#include <unordered_map>
+#include <queue>
+#include <algorithm>
+
+class NeuralNetwork {
+private:
+    struct NetworkNode {
+        int id;
+        NodeGene::Type type;
+        NodeGene::Activation activation;
+        double value;  // Current activation value
+        double bias;   // Node bias (if needed)
+
+        // Incoming connections: source_node_id -> weight
+        std::vector<std::pair<int, double>> incoming_connections;
+
+        NetworkNode(int node_id, NodeGene::Type t, NodeGene::Activation a)
+            : id(node_id), type(t), activation(a), value(0.0), bias(0.0) {
+        }
+    };
+
+    std::unordered_map<int, NetworkNode> nodes_;
+    std::vector<int> input_node_ids_;
+    std::vector<int> output_node_ids_;
+    std::vector<int> execution_order_;  // Topological order for forward propagation
+
+public:
+    NeuralNetwork() = default;
+
+    /**
+     * @brief Builds an executable neural network from a genome
+     */
+    static NeuralNetwork fromGenome(const Genome& genome);
+
+    /**
+     * @brief Performs forward propagation through the network
+     * @param inputs Vector of input values (must match input node count)
+     * @return Vector of output values
+     */
+    std::vector<double> evaluate(const std::vector<double>& inputs);
+
+    /**
+     * @brief Get the number of input nodes
+     */
+    size_t getInputCount() const { return input_node_ids_.size(); }
+
+    /**
+     * @brief Get the number of output nodes
+     */
+    size_t getOutputCount() const { return output_node_ids_.size(); }
+
+    /**
+     * @brief Reset all node values to zero (for sequential evaluations)
+     */
+    void reset();
+
+    /**
+     * @brief Debug: Print network structure
+     */
+    void printStructure() const;
+
+private:
+    /**
+     * @brief Build execution order using topological sort
+     */
+    void buildExecutionOrder();
+
+    /**
+     * @brief Apply activation function to a value
+     */
+    double applyActivation(double x, NodeGene::Activation activation) const;
+};
+
+// Core/Population/Population.cpp
+#include "Population.h"
+#include "../NeatConfig.h"
+#include <iostream>
+
+Population::Population() : next_node_id_(0) {
+    
+}
+
+void Population::initialize(const NeatConfig& config) {
+    genomes_.clear();
+    species_.clear();
+    generation_ = 0;
+    best_fitness_ = 0.0f;
+
+    // Reset the innovation tracker to ensure clean state
+    tracker_.reset();
+
+    // Start node IDs from 1 and ensure they stay positive
+    next_node_id_ = config.input_node_count + config.output_node_count + 1;
+
+    // Validate initial node ID
+    if (next_node_id_ <= 0) {
+        std::cout << "CRITICAL: Invalid initial next_node_id: " << next_node_id_ << std::endl;
+        next_node_id_ = 100; // Safe fallback
+    }
+
+    std::cout << "Population init: " << config.population_size << " genomes, next_node_id: " << next_node_id_ << std::endl;
+
+    for (int i = 0; i < config.population_size; i++) {
+        Genome genome = createInitialGenome(config);
+
+        // Validate the created genome
+        bool valid = true;
+        for (const auto& node : genome.getNodes().getData()) {
+            if (node.id <= 0) {
+                std::cout << "CRITICAL: Genome " << i << " has invalid node ID: " << node.id << std::endl;
+                valid = false;
+                break;
+            }
+        }
+
+        if (valid) {
+            genomes_.push_back(genome);
+        }
+        else {
+            // Create a fallback genome
+            std::cout << "Creating fallback genome for index " << i << std::endl;
+            genomes_.push_back(createFallbackGenome(config));
+        }
+    }
+
+    speciate(config);
+}
+
+Genome Population::createFallbackGenome(const NeatConfig& config) {
+    // Simple fallback: just input and output nodes, no connections
+    Genome genome;
+
+    // Input nodes
+    for (int i = 1; i <= config.input_node_count; i++) {
+        NodeGene node(i, i, NodeGene::INPUT, NodeGene::SIGMOID, 0.1f, static_cast<float>(i));
+        genome.getNodes().add(node);
+    }
+
+    // Output nodes
+    for (int i = 0; i < config.output_node_count; i++) {
+        int node_id = config.input_node_count + 1 + i;
+        NodeGene node(node_id, node_id, NodeGene::OUTPUT, NodeGene::SIGMOID, 0.9f, static_cast<float>(i + 1));
+        genome.getNodes().add(node);
+    }
+
+    return genome;
+}
+
+Genome Population::createInitialGenome(const NeatConfig& config) {
+    Genome genome;
+
+    // Add input nodes with proper positioning
+    for (int i = 1; i <= config.input_node_count; i++) {
+        float posX = 0.1f;  // Input layer
+        float posY = static_cast<float>(i) / (config.input_node_count + 1); // Normalize between 0 and 1
+        NodeGene node(i, i, NodeGene::INPUT, NodeGene::SIGMOID, posX, posY);
+
+        if (node.id <= 0) {
+            std::cout << "CRITICAL ERROR: Invalid input node ID " << node.id << std::endl;
+            throw std::runtime_error("Invalid input node ID in initial genome");
+        }
+
+        genome.getNodes().add(node);
+    }
+
+    // Add output nodes with proper positioning
+    int output_start_id = config.input_node_count + 1;
+    for (int i = 0; i < config.output_node_count; i++) {
+        int node_id = output_start_id + i;
+        float posX = 0.9f;  // Output layer  
+        float posY = static_cast<float>(i + 1) / (config.output_node_count + 1); // Normalize between 0 and 1
+        NodeGene node(node_id, node_id, NodeGene::OUTPUT, NodeGene::SIGMOID, posX, posY);
+
+        if (node.id <= 0) {
+            std::cout << "CRITICAL ERROR: Invalid output node ID " << node.id << std::endl;
+            throw std::runtime_error("Invalid output node ID in initial genome");
+        }
+
+        genome.getNodes().add(node);
+    }
+
+    // Create connections from inputs to outputs
+    int connections_created = 0;
+    for (int input_id = 1; input_id <= config.input_node_count; input_id++) {
+        for (int output_idx = 0; output_idx < config.output_node_count; output_idx++) {
+            int output_id = output_start_id + output_idx;
+
+            if (input_id <= 0 || output_id <= 0) {
+                std::cout << "CRITICAL ERROR: Invalid node IDs for connection: " << input_id << " -> " << output_id << std::endl;
+                continue;
+            }
+
+            // Higher probability of initial connections
+            if (NeatUtils::randomDouble(0.0, 1.0) < 0.9) {
+                int inno = tracker_.get_connection_innovation_num(input_id, output_id);
+                float weight = NeatUtils::randomDouble(config.initial_weight_min, config.initial_weight_max);
+                ConnectionGene conn(inno, input_id, output_id, weight, true);
+                genome.getConnections().add_sorted(conn);
+                connections_created++;
+            }
+        }
+    }
+
+    //std::cout << "Initial genome: " << genome.getNodes().size() << " nodes, " << connections_created << " connections" << std::endl;
+    return genome;
+}
+
+void Population::speciate(const NeatConfig& config) {
+    // Clear existing species members but keep representatives
+    for (auto& species : species_) {
+        species.clearMembers();
+    }
+
+    // Assign each genome to a species
+    for (auto& genome : genomes_) {
+        bool assigned = false;
+
+        // Try to assign to existing species
+        for (auto& species : species_) {
+            if (species.isCompatible(genome, config)) {
+                species.addMember(genome);
+                assigned = true;
+                break;
+            }
+        }
+
+        // If not compatible with any existing species, create new one
+        if (!assigned) {
+            species_.emplace_back(genome);
+        }
+    }
+
+    // Remove empty species
+    species_.erase(
+        std::remove_if(species_.begin(), species_.end(),
+            [](const Species& s) { return s.isEmpty(); }),
+        species_.end()
+    );
+}
+
+void Population::removeStaleSpecies(const NeatConfig &config) {
+    const int MAX_STALE_GENERATIONS = 15;
+
+    species_.erase(
+        std::remove_if(species_.begin(), species_.end(),
+            [MAX_STALE_GENERATIONS](Species& s) {
+                if (s.getAge() < 10) return false;
+                return s.getGenerationsWithoutImprovement() >= MAX_STALE_GENERATIONS;
+            }),
+        species_.end()
+    );
+}
+
+void Population::removeWeakSpecies() {
+    if (species_.empty()) return;
+
+    // First, calculate average fitness for all species (non-const iteration)
+    for (auto& species : species_) {
+        species.calculateAverageFitness();
+    }
+
+    // Now calculate total average fitness (const iteration)
+    float total_avg_fitness = 0.0f;
+    for (const auto& species : species_) {
+        total_avg_fitness += species.getAverageFitness();
+    }
+    float average_fitness = total_avg_fitness / species_.size();
+
+    // Remove species with below-average fitness
+    species_.erase(
+        std::remove_if(species_.begin(), species_.end(),
+            [average_fitness](const Species& s) {
+                return s.getAverageFitness() < average_fitness;
+            }),
+        species_.end()
+    );
+}
+
+void Population::calculateAdjustedFitness() {
+    // Calculate adjusted fitness (fitness sharing within species)
+    for (auto& species : species_) {
+        // Use non-const getMembers() to modify genomes
+        for (auto& genome : species.getMembers()) {
+            // Fitness is shared among species members
+            float adjusted = genome.getRawFitness() / species.size();
+            genome.setAdjustedFitness(adjusted);
+        }
+        species.calculateAverageFitness(); // Update species average
+    }
+}
+
+float Population::getGlobalAdjustedFitness() const {
+    float total = 0.0f;
+    for (const auto& species : species_) {
+        total += species.getTotalAdjustedFitness();
+    }
+    return total;
+}
+
+void Population::createNewGeneration(const NeatConfig& config) {
+    std::vector<Genome> new_genomes;
+
+    // Elitism: carry over best genomes from each species
+    for (auto& species : species_) {
+        species.sortByFitness();
+        size_t elite_count = std::max(static_cast<size_t>(species.size() * config.species_elitism_rate), size_t(1));
+
+        for (size_t i = 0; i < elite_count && i < species.getMembers().size(); i++) {
+            new_genomes.push_back(species.getMembers()[i]);
+        }
+    }
+
+    // Breed new offspring
+    float global_fitness = getGlobalAdjustedFitness();
+
+    for (auto& species : species_) {
+        size_t offspring_count = species.getOffspringCount(global_fitness, config);
+
+        for (size_t i = 0; i < offspring_count && new_genomes.size() < config.population_size; i++) {
+            Genome child = species.breed(tracker_, next_node_id_, config);
+            new_genomes.push_back(child);
+        }
+    }
+
+    // Fill remaining spots with random breeding
+    while (new_genomes.size() < config.population_size) {
+        if (species_.empty()) {
+            // Recreate a random genome to prevent crash
+            new_genomes.push_back(createInitialGenome(config));
+            continue;
+        }
+
+        int species_idx = NeatUtils::randomInt(0, static_cast<int>(species_.size()) - 1);
+        Genome child = species_[species_idx].breed(tracker_, next_node_id_, config);
+        new_genomes.push_back(child);
+    }
+
+
+    genomes_ = std::move(new_genomes);
+}
+
+void Population::evolveOneGeneration(const NeatConfig& config) {
+    generation_++;
+
+    // Update species age and stagnation
+    for (auto& species : species_) {
+        species.incrementAge();
+        species.setGenerationsWithoutImprovement(species.getGenerationsWithoutImprovement() + 1);
+    }
+
+    // Calculate fitness statistics
+    calculateAdjustedFitness();
+
+    // Update best genome
+    for (const auto& genome : genomes_) {
+        if (genome.getRawFitness() > best_fitness_) {
+            best_fitness_ = genome.getRawFitness();
+            best_genome_ = genome;
+        }
+    }
+
+    // Remove poorly performing species
+    removeStaleSpecies(config);
+    removeWeakSpecies();
+
+    // Create next generation
+    createNewGeneration(config);
+
+    // Re-speciate the new generation
+    speciate(config);
+}
+
+void Population::setGenomeFitness(int genome_index, float fitness) {
+    if (genome_index >= 0 && genome_index < genomes_.size()) {
+        genomes_[genome_index].setRawFitness(fitness);
+    }
+}
+
+void Population::printStatistics() const {
+    std::cout << "=== Generation " << generation_ << " ===" << std::endl;
+    std::cout << "Species: " << species_.size() << std::endl;
+    std::cout << "Best Fitness: " << best_fitness_ << std::endl;
+    std::cout << "Population Size: " << genomes_.size() << std::endl;
+
+    for (size_t i = 0; i < species_.size(); i++) {
+        std::cout << "  Species " << i << ": " << species_[i].size()
+            << " members, Best: " << species_[i].getBestFitness()
+            << ", Age: " << species_[i].getAge() << std::endl;
+    }
+    std::cout << std::endl;
+}
+
+// Core/Population/Population.h
+#pragma once
+
+#include "../Species/Species.h"
+#include "../Genome/Genome.h"
+#include "../Utils/InnovationTracker.h"
+#include "../NeatConfig.h"
+#include <vector>
+#include <memory>
+
+class Population {
+private:
+    std::vector<Species> species_;
+    std::vector<Genome> genomes_;
+    InnovationTracker tracker_;
+    int next_node_id_;
+
+    int generation_ = 0;
+    Genome best_genome_;
+    float best_fitness_ = 0.0f;
+
+public:
+    Population();
+
+    /**
+     * @brief Initialize population with minimal genomes
+     */
+    void initialize(const NeatConfig& config);
+
+    /**
+     * @brief Group genomes into species based on genetic distance
+     */
+    void speciate(const NeatConfig& config);
+
+    /**
+     * @brief Remove stale species that haven't improved
+     */
+    void removeStaleSpecies(const NeatConfig& config);
+
+    /**
+     * @brief Remove weak species with below-average fitness
+     */
+    void removeWeakSpecies();
+
+    /**
+     * @brief Calculate adjusted fitness for all genomes (shared within species)
+     */
+    void calculateAdjustedFitness();
+
+    /**
+     * @brief Create the next generation through selection and reproduction
+     */
+    void createNewGeneration(const NeatConfig& config);
+
+    /**
+     * @brief Run one complete generation of evolution
+     */
+    void evolveOneGeneration(const NeatConfig& config);
+
+    /**
+     * @brief Get the current best genome
+     */
+    const Genome& getBestGenome() const { return best_genome_; }
+
+    /**
+     * @brief Get current generation number
+     */
+    int getGeneration() const { return generation_; }
+
+    /**
+     * @brief Get all genomes in the population
+     */
+    const std::vector<Genome>& getGenomes() const { return genomes_; }
+
+    /**
+     * @brief Get all species
+     */
+    const std::vector<Species>& getSpecies() const { return species_; }
+
+    /**
+     * @brief Set raw fitness for all genomes (user must implement evaluation)
+     */
+    void setGenomeFitness(int genome_index, float fitness);
+
+    /**
+     * @brief Print population statistics
+     */
+    void printStatistics() const;
+
+private:
+    /**
+     * @brief Create a minimal initial genome with input and output nodes
+     */
+    Genome createInitialGenome(const NeatConfig& config);
+
+    /**
+     * @brief Get total adjusted fitness across all species
+     */
+    float getGlobalAdjustedFitness() const;
+
+    Genome createFallbackGenome(const NeatConfig& config);
+};
+
+// Core/Species/Species.cpp
+#include "Species.h"
+#include "../NeatConfig.h"
+
+Species::Species(const Genome& representative)
+    : representative_(representative) {
+    members_.push_back(representative);
+    best_fitness_ = representative.getRawFitness();
+}
+
+void Species::addMember(const Genome& genome) {
+    members_.push_back(genome);
+
+    // Update best fitness if needed
+    if (genome.getRawFitness() > best_fitness_) {
+        best_fitness_ = genome.getRawFitness();
+        generations_without_improvement_ = 0;
+    }
+}
+
+void Species::clearMembers() {
+    members_.clear();
+}
+
+void Species::calculateAverageFitness() {
+    if (members_.empty()) {
+        average_fitness_ = 0.0f;
+        return;
+    }
+
+    float total = 0.0f;
+    for (const auto& genome : members_) {
+        total += genome.getAdjustedFitness();
+    }
+    average_fitness_ = total / members_.size();
+}
+
+void Species::sortByFitness() {
+    std::sort(members_.begin(), members_.end(),
+        [](const Genome& a, const Genome& b) {
+            return a.getRawFitness() > b.getRawFitness();
+        });
+}
+
+bool Species::isCompatible(const Genome& genome, const NeatConfig& config) const {
+    float distance = representative_.calculateGeneticDistance(genome, config);
+    return distance < config.species_compatibility_threshold;
+}
+
+Genome Species::breed(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config) {
+    if (members_.empty()) {
+        throw std::runtime_error("Cannot breed from empty species");
+    }
+
+    // If only one member, clone and mutate
+    if (members_.size() == 1) {
+        Genome child = members_[0];
+        child.mutate(tracker, next_node_id, config);
+        return child;
+    }
+
+    // Tournament selection: pick two random members and take the fitter one
+    auto tournamentSelect = [this](int tournament_size = 3) -> const Genome& {
+        const Genome* best = nullptr;
+        for (int i = 0; i < tournament_size; i++) {
+            int index = NeatUtils::randomInt(0, members_.size() - 1);
+            if (!best || members_[index].getRawFitness() > best->getRawFitness()) {
+                best = &members_[index];
+            }
+        }
+        return *best;
+        };
+
+    const Genome& parent1 = tournamentSelect();
+    const Genome& parent2 = tournamentSelect();
+
+    // 25% chance of interspecies crossover if both parents are different
+    if (&parent1 != &parent2 && NeatUtils::randomDouble(0.0, 1.0) < 0.25) {
+        Genome child = Genome::crossover(parent1, parent2);
+        child.mutate(tracker, next_node_id, config);
+        return child;
+    }
+    else {
+        // Clone and mutate the fitter parent
+        const Genome& fitter = (parent1.getRawFitness() > parent2.getRawFitness()) ? parent1 : parent2;
+        Genome child = fitter;
+        child.mutate(tracker, next_node_id, config);
+        return child;
+    }
+}
+
+void Species::cullToBest(size_t keep_count) {
+    if (members_.size() <= keep_count) return;
+
+    sortByFitness();
+    members_.resize(keep_count);
+}
+
+float Species::getTotalAdjustedFitness() const {
+    float total = 0.0f;
+    for (const auto& genome : members_) {
+        total += genome.getAdjustedFitness();
+    }
+    return total;
+}
+
+size_t Species::getOffspringCount(float total_global_fitness, const NeatConfig& config) const {
+    if (total_global_fitness == 0.0f) return 0;
+
+    float species_fitness = getTotalAdjustedFitness();
+    float proportion = species_fitness / total_global_fitness;
+
+    return static_cast<size_t>(proportion * config.population_size);
+}
+
+// Core/Species/Species.h
+#pragma once
+
+#include "../Genome/Genome.h"
+#include "../Utils/InnovationTracker.h"
+#include <vector>
+#include <algorithm>
+
+class Species {
+private:
+    std::vector<Genome> members_;
+    Genome representative_;
+    float best_fitness_ = 0.0f;
+    float average_fitness_ = 0.0f;
+    int generations_without_improvement_ = 0;
+    int age_ = 0;
+
+public:
+    Species() = default;
+    explicit Species(const Genome& representative);
+
+    void addMember(const Genome& genome);
+    void clearMembers();
+    void calculateAverageFitness();
+    void sortByFitness();
+
+    /**
+     * @brief Breed a new genome within this species
+     */
+    Genome breed(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config);
+
+    /**
+     * @brief Check if a genome belongs to this species based on genetic distance
+     */
+    bool isCompatible(const Genome& genome, const NeatConfig& config) const;
+
+    /**
+     * @brief Kill off worst performing members
+     */
+    void cullToBest(size_t keep_count);
+
+    /**
+     * @brief Calculate total adjusted fitness for the species
+     */
+    float getTotalAdjustedFitness() const;
+
+    /**
+     * @brief Get number of offspring this species should produce
+     */
+    size_t getOffspringCount(float total_global_fitness, const NeatConfig& config) const;
+
+    // Getters
+    std::vector<Genome>& getMembers() { return members_; } // Non-const version
+    const std::vector<Genome>& getMembers() const { return members_; } // Const version
+    const Genome& getRepresentative() const { return representative_; }
+    float getBestFitness() const { return best_fitness_; }
+    float getAverageFitness() const { return average_fitness_; }
+    int getGenerationsWithoutImprovement() const { return generations_without_improvement_; }
+    int getAge() const { return age_; }
+    bool isEmpty() const { return members_.empty(); }
+    size_t size() const { return members_.size(); }
+
+    // Setters
+    void setRepresentative(const Genome& representative) { representative_ = representative; }
+    void setBestFitness(float fitness) { best_fitness_ = fitness; }
+    void setGenerationsWithoutImprovement(int generations) { generations_without_improvement_ = generations; }
+    void incrementAge() { age_++; }
+    void reset() {
+        clearMembers();
+        generations_without_improvement_ = 0;
+        age_ = 0;
+    }
+};
+
+// Core/Utils/IdManager.h
+#pragma once
+
+
+// Core/Utils/InnovationTracker.h
+#pragma once
+
+#include <map>
+#include <utility>
+#include <iostream>
+
+/**
+ * @brief Tracks all structural mutations that have ever occurred in the population.
+ * Ensures every unique connection and node addition gets a unique, permanent ID.
+ */
+class InnovationTracker {
+private:
+    int next_innovation_num_ = 1;
+    std::map<std::pair<int, int>, int> connection_history_;
+
+public:
+    InnovationTracker() {
+        std::cout << "InnovationTracker initialized with next_innovation_num_ = " << next_innovation_num_ << std::endl;
+    }
+
+    int get_connection_innovation_num(int from_node_id, int to_node_id) {
+        //std::cout << "get_connection_innovation_num called with: " << from_node_id << " -> " << to_node_id << std::endl;
+
+        // Validate inputs
+        if (from_node_id <= 0 || to_node_id <= 0) {
+            std::cout << "CRITICAL: InnovationTracker received invalid node IDs: "
+                << from_node_id << " -> " << to_node_id << std::endl;
+            // Return a safe innovation number but log the error
+            int safe_inno = next_innovation_num_++;
+            std::cout << "Returning safe innovation number: " << safe_inno << std::endl;
+            return safe_inno;
+        }
+
+        std::pair<int, int> key = { from_node_id, to_node_id };
+
+        if (connection_history_.count(key)) {
+            int existing = connection_history_[key];
+            //std::cout << "Found existing innovation: " << existing << " for " << from_node_id << " -> " << to_node_id << std::endl;
+            return existing;
+        }
+        else {
+            int new_num = next_innovation_num_++;
+            connection_history_[key] = new_num;
+            //std::cout << "Created new innovation: " << new_num << " for " << from_node_id << " -> " << to_node_id << std::endl;
+            //std::cout << "Next innovation number will be: " << next_innovation_num_ << std::endl;
+            return new_num;
+        }
+    }
+
+    int get_new_node_innovation_num() {
+        int new_num = next_innovation_num_++;
+        //std::cout << "Created new node innovation: " << new_num << std::endl;
+        //std::cout << "Next innovation number will be: " << next_innovation_num_ << std::endl;
+        return new_num;
+    }
+
+    void reset() {
+        std::cout << "InnovationTracker RESET" << std::endl;
+        next_innovation_num_ = 1;
+        connection_history_.clear();
+    }
+};
+
+// Core/Utils/RandomHashSet.h
+#pragma once
+
+#include <vector>
+#include <unordered_set>
+#include <algorithm>
+#include <stdexcept>
+
+#include "Utils.h" 
+
+template <typename T>
+class RandomHashSet {
+private:
+    std::unordered_set<T> set_;
+    std::vector<T> data_;
+
+public:
+    RandomHashSet() = default;
+
+    RandomHashSet(const RandomHashSet& other)
+        : set_(other.set_), data_(other.data_) {
+    }
+
+    RandomHashSet& operator=(const RandomHashSet& other) {
+        if (this != &other) {
+            set_ = other.set_;
+            data_ = other.data_;
+        }
+        return *this;
+    }
+
+    RandomHashSet(RandomHashSet&& other) noexcept
+        : set_(std::move(other.set_)), data_(std::move(other.data_)) {
+    }
+
+    RandomHashSet& operator=(RandomHashSet&& other) noexcept {
+        if (this != &other) {
+            set_ = std::move(other.set_);
+            data_ = std::move(other.data_);
+        }
+        return *this;
+    }
+
+    bool contains(const T& object) const {
+        return set_.count(object) > 0;
+    }
+
+    T& random_element() {
+        if (set_.empty()) {
+            throw std::runtime_error("Attempted to get random element from empty set.");
+        }
+
+        int index = NeatUtils::randomInt(0, size() - 1);
+
+        // Add bounds checking
+        if (index < 0 || index >= data_.size()) {
+            throw std::runtime_error("Random index out of bounds in RandomHashSet.");
+        }
+
+        return data_.at(index);
+    }
+
+    size_t size() const {
+        return data_.size();
+    }
+
+    void add(const T& object) {
+        if (set_.find(object) == set_.end()) {
+            set_.insert(object);
+            data_.push_back(object);
+        }
+    }
+
+    /**
+     * @brief Get element by index (O(1)).
+     */
+    const T& get(size_t index) const {
+        if (index >= size()) {
+            throw std::out_of_range("Index out of bounds in RandomHashSet::get.");
+        }
+        return data_.at(index);
+    }
+
+    /**
+     * @brief Get a mutable element by index (O(1)).
+     * NOTE: If you modify the object in a way that changes its hash,
+     * the unordered_set will become corrupted. Use with caution!
+     */
+    T& get(size_t index) {
+        if (index >= size()) {
+            throw std::out_of_range("Index " + std::to_string(index) +
+                " out of bounds in RandomHashSet::get (size = " +
+                std::to_string(size()) + ").");
+        }
+        return data_.at(index);
+    }
+
+    /**
+     * @brief Remove by index (O(1) average for set, O(N) for vector erase).
+     */
+    void remove_at(size_t index) {
+        if (index >= size()) return;
+
+        set_.erase(data_.at(index));
+        data_.erase(data_.begin() + index);
+    }
+
+    /**
+     * @brief Remove by object (O(N) average for vector find, O(1) average for set erase).
+     */
+    void remove(const T& object) {
+        if (set_.count(object) > 0) {
+            set_.erase(object);
+            data_.erase(std::remove(data_.begin(), data_.end(), object), data_.end());
+        }
+    }
+
+    void clear() {
+        set_.clear();
+        data_.clear();
+    }
+
+    const std::vector<T>& getData() const {
+        return data_;
+    }
+
+    /**
+     * @brief Adds a gene and keeps the internal vector sorted by innovation number.
+     * @tparam U The type of the object (must be convertible to T and have getInnovationNumber()).
+     * @param object The gene to add.
+     */
+    template <typename U = T>
+    void add_sorted(const U& object) {
+        if (set_.find(object) != set_.end()) return; // Already exists
+
+        int innovation_num = object.getInnovationNumber();
+
+        // Use std::upper_bound for efficient search in a sorted range (O(log N))
+        // This finds the first element whose innovation number is greater than the new one.
+        auto it = std::upper_bound(data_.begin(), data_.end(), object,
+            [](const U& a, const U& b) {
+                return a.getInnovationNumber() < b.getInnovationNumber();
+            }
+        );
+
+        // Insert at the calculated position (O(N) for insertion due to shift)
+        data_.insert(it, object);
+        set_.insert(object);
+    }
+
+    void print(std::ostream& os = std::cout) const {
+        os << "{ ";
+        for (const auto& item : data_) {
+            os << item.getInnovationNumber() << " ";
+        }
+        os << "}\n";
+    }
+
+    /**
+     * @brief Find element by ID (for types that have an 'id' member)
+     * @param id The ID to search for
+     * @return Pointer to the element if found, nullptr otherwise
+     */
+    T* find_by_id(int id) {
+        // Method 1: Linear search (simple but O(n))
+        for (auto& item : data_) {
+            if (item.id == id) {
+                return &item;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Const version of find_by_id
+     */
+    const T* find_by_id(int id) const {
+        for (const auto& item : data_) {
+            if (item.id == id) {
+                return &item;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Get element by ID with bounds checking
+     * @throws std::out_of_range if element not found
+     */
+    T& get_by_id(int id) {
+        T* result = find_by_id(id);
+        if (!result) {
+            throw std::out_of_range("Node with ID " + std::to_string(id) + " not found in RandomHashSet");
+        }
+        return *result;
+    }
+
+    /**
+     * @brief Const version of get_by_id
+     */
+    const T& get_by_id(int id) const {
+        const T* result = find_by_id(id);
+        if (!result) {
+            throw std::out_of_range("Node with ID " + std::to_string(id) + " not found in RandomHashSet");
+        }
+        return *result;
+    }
+};
+
+// Core/Utils/Utils.h
+#pragma once
+
+#include <random>
+#include <chrono>
+
+/**
+ * @brief Utility namespace for common NEAT operations.
+ * This handles random number generation, which is crucial for mutation.
+ */
+namespace NeatUtils {
+    // Shared random number generator engine, seeded once.
+    inline std::mt19937 rng(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+
+    /**
+     * @brief Generates a random double between min and max (inclusive/exclusive boundary depends on the distribution).
+     * @param min The lower bound.
+     * @param max The upper bound.
+     * @return A random double in the range [min, max].
+     */
+    inline double randomDouble(double min, double max) {
+        std::uniform_real_distribution<> dist(min, max);
+        return dist(rng);
+    }
+
+    /**
+     * @brief Generates a random integer between min and max (inclusive).
+     * @param min The lower bound.
+     * @param max The upper bound.
+     * @return A random integer in the range [min, max].
+     */
+    inline int randomInt(int min, int max) {
+        // Uniform distribution for integers is inclusive on both ends
+        std::uniform_int_distribution<> dist(min, max);
+        return dist(rng);
+    }
+
+    /**
+     * @brief A simple utility to check if an element is present in a vector.
+     * @tparam T The type of the element.
+     * @param vec The vector to search.
+     * @param val The value to find.
+     * @return True if the value is found, false otherwise.
+     */
+    template <typename T>
+    bool contains(const std::vector<T>& vec, const T& val) {
+        return std::find(vec.begin(), vec.end(), val) != vec.end();
+    }
+
+    template <typename T>
+    inline T clamp(T value, T min, T max) {
+        return (value < min) ? min : (value > max) ? max : value;
+    }
+
+    /**
+     * @brief Random boolean with given probability
+     */
+    inline bool randomBool(double probability = 0.5) {
+        return randomDouble(0.0, 1.0) < probability;
+    }
+
+    /**
+     * @brief Random sign (-1 or 1)
+     */
+    inline int randomSign() {
+        return randomBool() ? 1 : -1;
+    }
+
+    /**
+     * @brief Gaussian random number
+     */
+    inline double randomGaussian(double mean = 0.0, double stddev = 1.0) {
+        std::normal_distribution<double> dist(mean, stddev);
+        return dist(rng);
+    }
+}
+
+

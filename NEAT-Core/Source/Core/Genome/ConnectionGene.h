@@ -1,33 +1,47 @@
 #pragma once
 
-#include "NodeGene.h"
-#include <Core/Common/Constants.h>
+#include "Gene.h"
 
-class ConnectionGene {
-public:
-	ConnectionGene(NodeGene* from, NodeGene* to) : m_from(from), m_to(to) {}
+#include <stdexcept>
+#include <iostream>
+#include <string>
 
-	NodeGene* getFrom() const { return m_from; }
-	void setFrom(NodeGene* from) { m_from = from; }
-	NodeGene* getTo() const { return m_to; }
-	void setTo(NodeGene* to) { m_to = to; }
-	double getWeight() const { return m_weight; }
-	void setWeight(double weight) { m_weight = weight; }
-	bool isEnabled() const { return m_enabled; }
-	void setEnabled(bool enabled) { m_enabled = enabled; }
+struct ConnectionGene : public Gene {
+    int in_node_id;
+    int out_node_id;
 
-	bool operator==(const ConnectionGene& other) const {
-		return this->m_from == other.m_from && this->m_to == other.m_to;
-	}
+    float weight;
+    bool enabled;
 
-	int hashCode() const {
-		return m_from->getInnovationNumber() * MAX_NODES + m_to->getInnovationNumber();
-	}
+    ConnectionGene(int innovation_num, int fromId, int toId, float initial_weight = 0.0f, bool is_enabled = true)
+        : Gene(innovation_num),
+        in_node_id(fromId),
+        out_node_id(toId),
+        weight(initial_weight),
+        enabled(is_enabled)
+    {
 
-private:
-	NodeGene* m_from;
-	NodeGene* m_to;
+    }
 
-	double m_weight = 0.0;
-	bool m_enabled = true;
+    bool operator==(const ConnectionGene& other) const {
+        return in_node_id == other.in_node_id && out_node_id == other.out_node_id;
+    }
 };
+
+#include <functional>
+
+namespace std {
+    /**
+     * @brief Specialization of std::hash for ConnectionGene, required by unordered_set.
+     * We combine the two node IDs to create a unique hash.
+     */
+    template <>
+    struct hash<ConnectionGene> {
+        size_t operator()(const ConnectionGene& conn) const {
+            size_t h1 = hash<int>()(conn.in_node_id);
+            size_t h2 = hash<int>()(conn.out_node_id);
+
+            return h1 ^ (h2 << 1);
+        }
+    };
+}

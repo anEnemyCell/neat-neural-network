@@ -2,13 +2,12 @@
 
 class Gene {
 public:
-	Gene(int innovationNumber) { this->innovationNumber = innovationNumber; };
+    Gene(int innovation_number) : innovation_number(innovation_number) {}
+    Gene() : innovation_number(0) {}
 
-	Gene() = default;
-
-	int getInnovationNumber() const { return innovationNumber; };
-	void setInnovationNumber(int innovationNumber) { this->innovationNumber = innovationNumber; };
+    int getInnovationNumber() const { return innovation_number; }
+    void setInnovationNumber(int innovation_number) { this->innovation_number = innovation_number; }
 
 protected:
-	int innovationNumber;
+    int innovation_number;
 };

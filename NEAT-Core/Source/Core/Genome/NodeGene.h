@@ -2,18 +2,42 @@
 
 #include "Gene.h"
 
-class NodeGene : public Gene {
-public:
-    NodeGene(int innovationNumber) : Gene(innovationNumber), m_x(0), m_y(0) {};
+struct NodeGene : public Gene {
+    int id;
+    enum Type { INPUT, HIDDEN, OUTPUT };
+    Type type;
+    float x, y;
 
-	double getX() const { return m_x; }
-	void setX(double x) { m_x = x; }
-	double getY() const { return m_y; }
-	void setY(double y) { m_y = y; }
+    enum Activation { SIGMOID, RELU, TANH };
+    Activation activation;
 
-	int hashCode() const { return innovationNumber; }
+    NodeGene(int node_id, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
+        : Gene(0), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    }
 
-	bool operator==(const NodeGene& other) const { return this->innovationNumber == other.innovationNumber; }
-private:
-    double m_x, m_y;
+    NodeGene(int node_id, int innovation_num, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
+        : Gene(innovation_num), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    }
+
+    NodeGene() : Gene(0), id(0), type(HIDDEN), activation(SIGMOID), x(0), y(0) {
+    }
+
+    bool operator==(const NodeGene& other) const {
+        return id == other.id;
+    }
 };
+
+#include <functional>
+
+namespace std {
+    /**
+     * @brief Specialization of std::hash for NodeGene, required by unordered_set.
+     * Hashed based purely on the unique Node ID.
+     */
+    template <>
+    struct hash<NodeGene> {
+        size_t operator()(const NodeGene& node) const {
+            return hash<int>()(node.id);
+        }
+    };
+}
