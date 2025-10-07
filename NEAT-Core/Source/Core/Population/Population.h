@@ -18,6 +18,11 @@ private:
     Genome best_genome_;
     float best_fitness_ = 0.0f;
 
+    float current_mutation_rate_ = 1.0f;
+
+    int generations_without_improvement_ = 0;
+    float previous_best_fitness_ = 0.0f;
+
 public:
     Population();
 
@@ -44,7 +49,7 @@ public:
     /**
      * @brief Calculate adjusted fitness for all genomes (shared within species)
      */
-    void calculateAdjustedFitness();
+    void calculateAdjustedFitness(const NeatConfig& config);
 
     /**
      * @brief Create the next generation through selection and reproduction
@@ -98,4 +103,6 @@ private:
     float getGlobalAdjustedFitness() const;
 
     Genome createFallbackGenome(const NeatConfig& config);
+
+    NeatConfig getDecayedConfig(const NeatConfig& base_config) const;
 };

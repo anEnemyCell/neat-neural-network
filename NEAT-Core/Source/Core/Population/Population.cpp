@@ -1,6 +1,9 @@
 #include "Population.h"
-#include "../NeatConfig.h"
+
+#include "Core/NeatConfig.h"
+#include "Core/Utils/Utils.h"
 #include <iostream>
+
 
 Population::Population() : next_node_id_(0) {
     
@@ -12,17 +15,16 @@ void Population::initialize(const NeatConfig& config) {
     generation_ = 0;
     best_fitness_ = 0.0f;
 
+	// Reset stagnation counters
+    generations_without_improvement_ = 0;
+    previous_best_fitness_ = 0.0f;
+    current_mutation_rate_ = 1.0f;
+
     // Reset the innovation tracker to ensure clean state
     tracker_.reset();
 
     // Start node IDs from 1 and ensure they stay positive
     next_node_id_ = config.input_node_count + config.output_node_count + 1;
-
-    // Validate initial node ID
-    if (next_node_id_ <= 0) {
-        std::cout << "CRITICAL: Invalid initial next_node_id: " << next_node_id_ << std::endl;
-        next_node_id_ = 100; // Safe fallback
-    }
 
     std::cout << "Population init: " << config.population_size << " genomes, next_node_id: " << next_node_id_ << std::endl;
 
@@ -72,36 +74,38 @@ Genome Population::createFallbackGenome(const NeatConfig& config) {
     return genome;
 }
 
+NeatConfig Population::getDecayedConfig(const NeatConfig& base_config) const {
+    NeatConfig decayed = base_config;
+    decayed.mutation_weight_perturb_chance *= current_mutation_rate_;
+    decayed.mutation_bias_perturb_chance *= current_mutation_rate_;
+    decayed.mutation_add_connection_chance *= current_mutation_rate_;
+    decayed.mutation_add_node_chance *= current_mutation_rate_;
+	decayed.mutation_link_toggle_chance *= current_mutation_rate_;
+	decayed.mutation_remove_node_chance *= current_mutation_rate_;
+	decayed.mutation_remove_connection_chance *= current_mutation_rate_;
+	decayed.mutation_change_activation_chance *= current_mutation_rate_;
+    return decayed;
+}
+
 Genome Population::createInitialGenome(const NeatConfig& config) {
     Genome genome;
 
-    // Add input nodes with proper positioning
+    // Add input nodes
     for (int i = 1; i <= config.input_node_count; i++) {
-        float posX = 0.1f;  // Input layer
-        float posY = static_cast<float>(i) / (config.input_node_count + 1); // Normalize between 0 and 1
-        NodeGene node(i, i, NodeGene::INPUT, NodeGene::SIGMOID, posX, posY);
-
-        if (node.id <= 0) {
-            std::cout << "CRITICAL ERROR: Invalid input node ID " << node.id << std::endl;
-            throw std::runtime_error("Invalid input node ID in initial genome");
-        }
-
+        float bias = 0.0f;
+        NodeGene node(i, i, NodeGene::INPUT, NodeGene::SIGMOID, 0.1f,
+            static_cast<float>(i) / (config.input_node_count + 1), bias);
         genome.getNodes().add(node);
     }
 
-    // Add output nodes with proper positioning
+    // Add output nodes
     int output_start_id = config.input_node_count + 1;
     for (int i = 0; i < config.output_node_count; i++) {
-        int node_id = output_start_id + i;
-        float posX = 0.9f;  // Output layer  
-        float posY = static_cast<float>(i + 1) / (config.output_node_count + 1); // Normalize between 0 and 1
-        NodeGene node(node_id, node_id, NodeGene::OUTPUT, NodeGene::SIGMOID, posX, posY);
-
-        if (node.id <= 0) {
-            std::cout << "CRITICAL ERROR: Invalid output node ID " << node.id << std::endl;
-            throw std::runtime_error("Invalid output node ID in initial genome");
-        }
-
+        float bias = config.use_bias ?
+            NeatUtils::randomDouble(config.initial_bias_min, config.initial_bias_max) : 0.0f;
+        NodeGene node(output_start_id + i, output_start_id + i, NodeGene::OUTPUT,
+            NodeGene::SIGMOID, 0.9f,
+            static_cast<float>(i + 1) / (config.output_node_count + 1), bias);
         genome.getNodes().add(node);
     }
 
@@ -132,7 +136,7 @@ Genome Population::createInitialGenome(const NeatConfig& config) {
 }
 
 void Population::speciate(const NeatConfig& config) {
-    // Clear existing species members but keep representatives
+    // Clear existing species members
     for (auto& species : species_) {
         species.clearMembers();
     }
@@ -141,7 +145,7 @@ void Population::speciate(const NeatConfig& config) {
     for (auto& genome : genomes_) {
         bool assigned = false;
 
-        // Try to assign to existing species
+        // Try existing species
         for (auto& species : species_) {
             if (species.isCompatible(genome, config)) {
                 species.addMember(genome);
@@ -150,16 +154,37 @@ void Population::speciate(const NeatConfig& config) {
             }
         }
 
-        // If not compatible with any existing species, create new one
+        // Create new species if not assigned
         if (!assigned) {
-            species_.emplace_back(genome);
+            // Check if we've reached max species count
+            if (species_.size() < config.max_species_count) {
+                species_.emplace_back(genome);
+            }
+            else {
+                // Assign to most compatible existing species
+                float best_distance = std::numeric_limits<float>::max();
+                Species* best_species = nullptr;
+
+                for (auto& species : species_) {
+                    float distance = species.getRepresentative().calculateGeneticDistance(genome, config);
+                    if (distance < best_distance) {
+                        best_distance = distance;
+                        best_species = &species;
+                    }
+                }
+                if (best_species) {
+                    best_species->addMember(genome);
+                }
+            }
         }
     }
 
-    // Remove empty species
+    // Remove species that are too small
     species_.erase(
         std::remove_if(species_.begin(), species_.end(),
-            [](const Species& s) { return s.isEmpty(); }),
+            [&config](const Species& s) {
+                return s.size() < config.min_species_size;
+            }),
         species_.end()
     );
 }
@@ -202,14 +227,26 @@ void Population::removeWeakSpecies() {
     );
 }
 
-void Population::calculateAdjustedFitness() {
+void Population::calculateAdjustedFitness(const NeatConfig& config) {
     for (auto& species : species_) {
-        // First calculate species size for sharing
-        size_t species_size = species.size();
-
         for (auto& genome : species.getMembers()) {
-            // Fitness sharing: divide by species size
-            float adjusted = genome.getRawFitness() / species_size;
+            float raw_fitness = genome.getRawFitness();
+
+            // Apply complexity penalty
+            float complexity_penalty = genome.getComplexity() * config.complexity_regulation;
+            float adjusted = std::max(0.0f, raw_fitness - complexity_penalty);
+
+            // Apply species age bonuses/penalties
+            if (species.getAge() < config.species_young_age_threshold) {
+                adjusted *= config.species_young_age_bonus;
+            }
+            else if (species.getAge() > config.species_young_age_threshold * 3) { // Old species
+                adjusted *= config.species_old_age_penalty;
+            }
+
+            // Apply species size sharing
+            adjusted /= species.size();
+
             genome.setAdjustedFitness(adjusted);
         }
         species.calculateAverageFitness();
@@ -226,10 +263,15 @@ float Population::getGlobalAdjustedFitness() const {
 
 void Population::createNewGeneration(const NeatConfig& config) {
     std::vector<Genome> new_genomes;
+    new_genomes.reserve(config.population_size);
 
-    // Global elitism: always preserve the absolute best genome
-    if (best_genome_.getRawFitness() > 0) {
-        new_genomes.push_back(best_genome_);
+    // Global elitism: preserve best genomes
+    if (config.elitism_global && best_genome_.getRawFitness() > 0) {
+        for (int i = 0; i < config.elitism_count && i < genomes_.size(); i++) {
+            // For simplicity, we'll just keep the absolute best
+            // In a full implementation, you'd keep top N genomes
+            new_genomes.push_back(best_genome_);
+        }
     }
 
     // Elitism: carry over best genomes from each species FIRST
@@ -283,6 +325,25 @@ void Population::createNewGeneration(const NeatConfig& config) {
 void Population::evolveOneGeneration(const NeatConfig& config) {
     generation_++;
 
+    // Check for global stagnation
+    if (best_fitness_ <= previous_best_fitness_) {
+        generations_without_improvement_++;
+    }
+    else {
+        generations_without_improvement_ = 0;
+        previous_best_fitness_ = best_fitness_;
+    }
+
+    // Reset population if global stagnation detected
+    if (generations_without_improvement_ >= config.stagnation_generations) {
+        std::cout << "Global stagnation detected - resetting population" << std::endl;
+        initialize(config);
+        return;
+    }
+
+    // Apply mutation rate decay
+    current_mutation_rate_ *= config.mutation_rate_decay;
+
     // Update species age and stagnation
     for (auto& species : species_) {
         species.incrementAge();
@@ -290,7 +351,7 @@ void Population::evolveOneGeneration(const NeatConfig& config) {
     }
 
     // Calculate fitness statistics
-    calculateAdjustedFitness();
+    calculateAdjustedFitness(config);
 
     // Update best genome
     for (const auto& genome : genomes_) {

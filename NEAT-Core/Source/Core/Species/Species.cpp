@@ -1,5 +1,7 @@
 #include "Species.h"
-#include "../NeatConfig.h"
+
+#include "Core/NeatConfig.h"
+#include <Core/Utils/Utils.h>
 
 Species::Species(const Genome& representative)
     : representative_(representative) {
@@ -43,7 +45,8 @@ void Species::sortByFitness() {
 
 bool Species::isCompatible(const Genome& genome, const NeatConfig& config) const {
     float distance = representative_.calculateGeneticDistance(genome, config);
-    return distance < config.species_compatibility_threshold;
+    float adjusted_threshold = config.species_compatibility_threshold * config.species_compatibility_mod;
+    return distance < adjusted_threshold;
 }
 
 Genome Species::breed(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config) {
@@ -51,42 +54,88 @@ Genome Species::breed(InnovationTracker& tracker, int& next_node_id, const NeatC
         throw std::runtime_error("Cannot breed from empty species");
     }
 
-    // If only one member, clone and mutate
-    if (members_.size() == 1) {
-        Genome child = members_[0];
-        child.mutate(tracker, next_node_id, config);
-        return child;
-    }
+    // Tournament selection with configurable selection power
+    auto tournamentSelect = [this, &config]() -> const Genome& {
+        int tournament_size = std::max(2, static_cast<int>(members_.size() * config.selection_tournament_size));
+        tournament_size = std::min(tournament_size, static_cast<int>(members_.size()));
 
-    // Sort by fitness to ensure we pick good parents
-    sortByFitness();
+        if (config.crossover_fitness_based) {
+            // Fitness-based tournament selection with selection power
+            const Genome* best = nullptr;
+            for (int i = 0; i < tournament_size; i++) {
+                int idx = NeatUtils::randomInt(0, members_.size() - 1);
+                if (!best) {
+                    best = &members_[idx];
+                }
+                else {
+                    // Apply selection power - higher power means stronger selection pressure
+                    // Avoid division by zero
+                    float current_fitness = members_[idx].getRawFitness();
+                    float best_fitness = best->getRawFitness();
 
-    // Biased selection: better genomes are more likely to be chosen
-    auto selectParent = [this]() -> const Genome& {
-        // Use exponential selection pressure
-        int idx1 = NeatUtils::randomInt(0, members_.size() - 1);
-        int idx2 = NeatUtils::randomInt(0, members_.size() - 1);
+                    if (best_fitness == 0.0f) {
+                        // If best has zero fitness, always take the new one if it has positive fitness
+                        if (current_fitness > 0.0f) {
+                            best = &members_[idx];
+                        }
+                    }
+                    else {
+                        float fitness_ratio = current_fitness / best_fitness;
+                        float selection_prob = std::pow(fitness_ratio, config.selection_power);
 
-        // Tournament selection: pick the better of two random genomes
-        return (members_[idx1].getRawFitness() > members_[idx2].getRawFitness())
-            ? members_[idx1] : members_[idx2];
+                        if (NeatUtils::randomBool(selection_prob)) {
+                            best = &members_[idx];
+                        }
+                    }
+                }
+            }
+            return *best;
+        }
+        else {
+            // Random selection (no fitness bias)
+            int idx = NeatUtils::randomInt(0, members_.size() - 1);
+            return members_[idx];
+        }
         };
 
-    const Genome& parent1 = selectParent();
-    const Genome& parent2 = selectParent();
+    const Genome& parent1 = tournamentSelect();
 
-    // Always crossover when we have two different parents
-    if (&parent1 != &parent2) {
-        Genome child = Genome::crossover(parent1, parent2);
-        child.mutate(tracker, next_node_id, config);
-        return child;
+    // 80% chance to use crossover, 20% chance to clone
+    if (members_.size() > 1 && NeatUtils::randomBool(0.8)) {
+        const Genome& parent2 = tournamentSelect();
+
+        // Ensure we have two different parents
+        int attempts = 0;
+        while (&parent1 == &parent2 && attempts < 10) {
+            const Genome& newParent2 = tournamentSelect();
+            if (&parent1 != &newParent2) {
+                // Use the new parent and break
+                Genome child = Genome::crossover(parent1, newParent2, config);
+                child.mutate(tracker, next_node_id, config);
+                return child;
+            }
+            attempts++;
+        }
+
+        // If we still have the same parent after attempts, do crossover anyway
+        // or fall back to mutation only
+        if (&parent1 == &parent2) {
+            // Fall back to mutation only
+            Genome child = parent1;
+            child.mutate(tracker, next_node_id, config);
+            return child;
+        }
+        else {
+            Genome child = Genome::crossover(parent1, parent2, config);
+            child.mutate(tracker, next_node_id, config);
+            return child;
+        }
     }
-    else {
-        // If same parent selected, clone and mutate
-        Genome child = parent1;
-        child.mutate(tracker, next_node_id, config);
-        return child;
-    }
+
+    // Clone and mutate
+    Genome child = parent1;
+    child.mutate(tracker, next_node_id, config);
+    return child;
 }
 
 void Species::cullToBest(size_t keep_count) {

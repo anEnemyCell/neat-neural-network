@@ -7,19 +7,20 @@ struct NodeGene : public Gene {
     enum Type { INPUT, HIDDEN, OUTPUT };
     Type type;
     float x, y;
+    float bias;
 
-    enum Activation { SIGMOID, RELU, TANH };
+    enum Activation { SIGMOID, RELU, TANH, LEAKY_RELU, LINEAR, SWISH };
     Activation activation;
 
-    NodeGene(int node_id, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
-        : Gene(0), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    NodeGene(int node_id, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f, float b = 0.0f)
+        : Gene(0), id(node_id), type(t), activation(a), x(posX), y(posY), bias(b) {
     }
 
-    NodeGene(int node_id, int innovation_num, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f)
-        : Gene(innovation_num), id(node_id), type(t), activation(a), x(posX), y(posY) {
+    NodeGene(int node_id, int innovation_num, Type t, Activation a = SIGMOID, float posX = 0.0f, float posY = 0.0f, float b = 0.0f)
+        : Gene(innovation_num), id(node_id), type(t), activation(a), x(posX), y(posY), bias(b) {
     }
 
-    NodeGene() : Gene(0), id(0), type(HIDDEN), activation(SIGMOID), x(0), y(0) {
+    NodeGene() : Gene(0), id(0), type(HIDDEN), activation(SIGMOID), x(0), y(0), bias(0.0f) {
     }
 
     bool operator==(const NodeGene& other) const {

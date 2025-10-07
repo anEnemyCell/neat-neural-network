@@ -42,7 +42,7 @@ public:
      * @param parent2 The less fit parent.
      * @return A new Genome object (the offspring).
      */
-    static Genome crossover(const Genome& parent1, const Genome& parent2);
+    static Genome crossover(const Genome& parent1, const Genome& parent2, const NeatConfig& config);
 
     /**
      * @brief Applies a random structural or weight change to the genome.
@@ -66,13 +66,32 @@ public:
      */
     void printSummary(std::ostream& os = std::cout) const;
 
-private:
-    void mutateWeights(float strength);
-    void mutateAddConnection(InnovationTracker& tracker);
-    void mutateAddNode(InnovationTracker& tracker, int& next_node_id);
-    void mutateLinkToggle();
+    inline bool isFull(const NeatConfig& config) const {
+        return nodes_.size() >= config.max_nodes ||
+            connections_.size() >= config.max_connections;
+    }
 
-    bool wouldCreateCycle(int from_node_id, int to_node_id) const;
+    inline bool wouldExceedNodeLimit(const NeatConfig& config) const {
+        return nodes_.size() >= config.max_nodes;
+    }
+
+    inline bool wouldExceedConnectionLimit(const NeatConfig& config) const {
+        return connections_.size() >= config.max_connections;
+    }
+
+    inline float getComplexity() const {
+        return nodes_.size() + connections_.size() * 0.5f;
+    }
+
+private:
+    void mutateWeights(const NeatConfig& config);
+    void mutateBias(const NeatConfig& config);
+    void mutateAddConnection(InnovationTracker& tracker, const NeatConfig& config);
+    void mutateAddNode(InnovationTracker& tracker, int& next_node_id, const NeatConfig& config);
+    void mutateLinkToggle(const NeatConfig& config);
+    void mutateRemoveNode();
+    void mutateRemoveConnection();
+    void mutateActivationFunction(const NeatConfig& config);
 
 private:
     RandomHashSet<NodeGene> nodes_;

@@ -10,25 +10,15 @@
 
 class NeuralNetwork {
 private:
-    struct NetworkNode {
-        int id;
-        NodeGene::Type type;
-        NodeGene::Activation activation;
-        double value;  // Current activation value
-        double bias;   // Node bias (if needed)
+private:
+    // Store node information directly from NodeGene
+    std::unordered_map<int, NodeGene> nodes_;  // node_id -> NodeGene
+    std::unordered_map<int, double> node_values_;  // node_id -> current activation value
+    std::unordered_map<int, std::vector<std::pair<int, double>>> incoming_connections_;  // node_id -> [(source_id, weight)]
 
-        // Incoming connections: source_node_id -> weight
-        std::vector<std::pair<int, double>> incoming_connections;
-
-        NetworkNode(int node_id, NodeGene::Type t, NodeGene::Activation a)
-            : id(node_id), type(t), activation(a), value(0.0), bias(0.0) {
-        }
-    };
-
-    std::unordered_map<int, NetworkNode> nodes_;
     std::vector<int> input_node_ids_;
     std::vector<int> output_node_ids_;
-    std::vector<int> execution_order_;  // Topological order for forward propagation
+    std::vector<int> execution_order_;
 
 public:
     NeuralNetwork() = default;
@@ -59,11 +49,6 @@ public:
      * @brief Reset all node values to zero (for sequential evaluations)
      */
     void reset();
-
-    /**
-     * @brief Debug: Print network structure
-     */
-    void printStructure() const;
 
 private:
     /**

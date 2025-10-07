@@ -1,13 +1,16 @@
 #include "NeuralNetwork.h"
 
 #include <iostream>
+#include <cmath>
 
 NeuralNetwork NeuralNetwork::fromGenome(const Genome& genome) {
     NeuralNetwork network;
 
-    // 1. Create nodes
+    // 1. Copy nodes and initialize values
     for (const auto& node_gene : genome.getNodes().getData()) {
-        network.nodes_.emplace(node_gene.id, NetworkNode(node_gene.id, node_gene.type, node_gene.activation));
+        network.nodes_[node_gene.id] = node_gene;
+        network.node_values_[node_gene.id] = 0.0;
+
         if (node_gene.type == NodeGene::INPUT) {
             network.input_node_ids_.push_back(node_gene.id);
         }
@@ -16,59 +19,33 @@ NeuralNetwork NeuralNetwork::fromGenome(const Genome& genome) {
         }
     }
 
-    std::sort(network.input_node_ids_.begin(), network.input_node_ids_.end());
-    std::sort(network.output_node_ids_.begin(), network.output_node_ids_.end());
-
-    // 2. Add connections (assumed valid and enabled)
+    // 2. Build connection map
     for (const auto& conn_gene : genome.getConnections().getData()) {
-        network.nodes_.at(conn_gene.out_node_id).incoming_connections.emplace_back(
-            conn_gene.in_node_id, conn_gene.weight
-        );
+        if (conn_gene.enabled) {
+            network.incoming_connections_[conn_gene.out_node_id].emplace_back(
+                conn_gene.in_node_id, conn_gene.weight
+            );
+        }
     }
 
     // 3. Build execution order
     network.buildExecutionOrder();
-
     return network;
 }
 
 void NeuralNetwork::buildExecutionOrder() {
     execution_order_.clear();
 
-    std::unordered_map<int, int> in_degree;
-    std::unordered_map<int, std::vector<int>> outgoing_edges;
-    std::queue<int> queue;
-
+    std::vector<std::pair<float, int>> node_order;
     for (const auto& [node_id, node] : nodes_) {
-        in_degree[node_id] = 0;
+        node_order.emplace_back(node.x, node_id);
     }
 
-    for (const auto& [target_id, node] : nodes_) {
-        for (const auto& conn : node.incoming_connections) {
-            outgoing_edges[conn.first].push_back(target_id);
-            in_degree[target_id]++;
-        }
+    std::sort(node_order.begin(), node_order.end());
+    execution_order_.reserve(node_order.size());
+    for (const auto& [x, node_id] : node_order) {
+        execution_order_.push_back(node_id);
     }
-
-    for (const auto& [node_id, _] : nodes_) {
-        if (in_degree[node_id] == 0) {
-            queue.push(node_id);
-        }
-    }
-
-    while (!queue.empty()) {
-        int current_id = queue.front();
-        queue.pop();
-        execution_order_.push_back(current_id);
-
-        for (int target_id : outgoing_edges[current_id]) {
-            if (--in_degree[target_id] == 0) {
-                queue.push(target_id);
-            }
-        }
-    }
-
-    // No cycle check needed for feedforward-only networks
 }
 
 std::vector<double> NeuralNetwork::evaluate(const std::vector<double>& inputs) {
@@ -80,78 +57,61 @@ std::vector<double> NeuralNetwork::evaluate(const std::vector<double>& inputs) {
 
     // 1. Set input values
     for (size_t i = 0; i < input_node_ids_.size(); i++) {
-        nodes_.at(input_node_ids_[i]).value = inputs[i];
+        node_values_[input_node_ids_[i]] = inputs[i];
     }
 
-    // 2. Propagate through network in topological order
+    // 2. Propagate through network
     for (int node_id : execution_order_) {
-        auto& node = nodes_.at(node_id);
-
-        // Skip input nodes (already set)
+        const auto& node = nodes_[node_id];
         if (node.type == NodeGene::INPUT) continue;
 
         double sum = 0.0;
-
-        // Sum all incoming connections
-        for (const auto& conn : node.incoming_connections) {
-            const auto& source_node = nodes_.at(conn.first);
-            sum += source_node.value * conn.second;
+        if (incoming_connections_.count(node_id)) {
+            for (const auto& [source_id, weight] : incoming_connections_.at(node_id)) {
+                sum += node_values_[source_id] * weight;
+            }
         }
 
-        // Add bias (if using bias nodes)
-        // sum += node.bias;
+        sum += nodes_[node_id].bias;
 
-        // Apply activation function
-        node.value = applyActivation(sum, node.activation);
+        node_values_[node_id] = applyActivation(sum, node.activation);
     }
 
-    // 3. Collect output values
+    // 3. Collect outputs
     std::vector<double> outputs;
-    outputs.reserve(output_node_ids_.size());
     for (int output_id : output_node_ids_) {
-        outputs.push_back(nodes_.at(output_id).value);
+        outputs.push_back(node_values_[output_id]);
     }
-
     return outputs;
 }
 
 double NeuralNetwork::applyActivation(double x, NodeGene::Activation activation) const {
     switch (activation) {
     case NodeGene::SIGMOID:
-        return 1.0 / (1.0 + std::exp(-x));
+        return 1.0 / (1.0 + std::exp(-x)); // [0, 1]
 
     case NodeGene::RELU:
-        return std::max(0.0, x);
+        return std::max(0.0, x); // [0, inf)
 
     case NodeGene::TANH:
-        return std::tanh(x);
+        return std::tanh(x); // [-1, 1]
+
+    case NodeGene::LEAKY_RELU:
+        return (x > 0.0) ? x : 0.01 * x; // (-inf, inf) - allows small negatives
+
+    case NodeGene::LINEAR:
+        return x; // (-inf, inf) - direct passthrough
+
+    case NodeGene::SWISH:
+        return x / (1.0 + std::exp(-x)); // (-inf, inf) - smooth, handles negatives
 
     default:
-        return 1.0 / (1.0 + std::exp(-x)); // Default to sigmoid
+        return std::tanh(x);
     }
 }
 
 void NeuralNetwork::reset() {
-    for (auto& pair : nodes_) {
-        pair.second.value = 0.0;
+    for (auto& [node_id, value] : node_values_) {
+        value = 0.0;
     }
-}
-
-void NeuralNetwork::printStructure() const {
-    std::cout << "Neural Network Structure:" << std::endl;
-    std::cout << "Inputs: " << input_node_ids_.size() << ", Outputs: " << output_node_ids_.size()
-        << ", Total Nodes: " << nodes_.size() << std::endl;
-
-    std::cout << "Execution Order: ";
-    for (int id : execution_order_) {
-        std::cout << id << " ";
-    }
-    std::cout << std::endl;
-
-    // Count connections
-    size_t total_connections = 0;
-    for (const auto& pair : nodes_) {
-        total_connections += pair.second.incoming_connections.size();
-    }
-    std::cout << "Total Enabled Connections: " << total_connections << std::endl;
 }
